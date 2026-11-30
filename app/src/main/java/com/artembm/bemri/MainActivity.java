@@ -2,18 +2,23 @@ package com.artembm.bemri;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioTrack;
+import android.media.MediaPlayer;
 import android.media.ToneGenerator;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.speech.tts.TextToSpeech;
+import android.text.InputType;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -25,9 +30,13 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -46,16 +55,17 @@ public class MainActivity extends Activity {
     private final String[] gfxNames = {"УЖАСНАЯ", "ОБЫЧНАЯ", "МЕГА", "УЛЬТРА"};
     private final int[] gfxDelay = {65, 33, 20, 16};
 
-    private int mood = 0, hunger = 80, energy = 85, trust = 65, stress = 10, idleTicks = 0, bootTicks = 75;
+    private int mood = 0, hunger = 80, energy = 85, trust = 70, stress = 10, idleTicks = 0, bootTicks = 80;
     private boolean isSleeping = false, isStarEyes = false, isHeartEyes = false, isCrying = false, isExiting = false;
     private int petTimer = 0, tickleTimer = 0, highFiveTimer = 0, hugTimer = 0;
     private int eatTimer = 0, painTimer = 0, winkTimer = 0, speakTimer = 0, rpsTimer = 0, rpsGesture = 0;
     private int eyeX = 0, eyeY = 0, secretNum = 5;
     private boolean guessGame = false;
+    private String pendingQuestion = "";
 
-    private TextToSpeech tts;
-    private boolean ttsReady = false;
     private ToneGenerator toneGen;
+    private MediaPlayer musicPlayer;
+    private volatile boolean stopVoice = false;
     private final Random rnd = new Random();
 
     private OledView oledView;
@@ -65,36 +75,11 @@ public class MainActivity extends Activity {
     private TextView psycheText;
     private Button gfxBtn;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private void detectHardware() {
-        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-        am.getMemoryInfo(mi);
-        long ramMb = mi.totalMem / (1024L * 1024L);
-        int cores = Runtime.getRuntime().availableProcessors();
-        if (ramMb <= 2200 || cores <= 4) gfxTier = 0;
-        else if (ramMb <= 4200) gfxTier = 1;
-        else if (ramMb <= 6500) gfxTier = 2;
-        else gfxTier = 3;
-    }
-
-    private String pick(String... arr) {
-        return arr[rnd.nextInt(arr.length)];
-    }
-
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         detectHardware();
         try { toneGen = new ToneGenerator(AudioManager.STREAM_MUSIC, 65); } catch (Exception ignored) {}
-
-        tts = new TextToSpeech(this, s -> {
-            if (s == TextToSpeech.SUCCESS) {
-                int r = tts.setLanguage(new Locale("ru", "RU"));
-                tts.setPitch(1.24f);
-                tts.setSpeechRate(1.08f);
-                ttsReady = (r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED);
-            }
-        });
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -107,7 +92,7 @@ public class MainActivity extends Activity {
         top.setPadding(0, 0, 0, 8);
 
         TextView title = new TextView(this);
-        title.setText("BEMRI 2.0");
+        title.setText("BEMRI CORE // v2.0");
         title.setTextColor(Color.parseColor("#00D2FF"));
         title.setTextSize(16);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -122,10 +107,11 @@ public class MainActivity extends Activity {
         gfxBtn.setOnClickListener(v -> {
             gfxTier = (gfxTier + 1) % 4;
             gfxBtn.setText("ГРФ: " + gfxNames[gfxTier]);
-            bemriReply("Режим графики переключён на: " + gfxNames[gfxTier] + "!");
+            bemriReply("Графика переключена на: " + gfxNames[gfxTier] + "!");
         });
         top.addView(gfxBtn);
         root.addView(top);
+
         psycheText = new TextView(this);
         psycheText.setTextColor(Color.parseColor("#93A8CC"));
         psycheText.setTextSize(11);
@@ -134,7 +120,7 @@ public class MainActivity extends Activity {
         root.addView(psycheText);
 
         oledView = new OledView(this);
-        LinearLayout.LayoutParams op = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 420);
+        LinearLayout.LayoutParams op = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 430);
         op.setMargins(0, 0, 0, 14);
         root.addView(oledView, op);
 
@@ -174,14 +160,37 @@ public class MainActivity extends Activity {
         root.addView(bot);
         setContentView(root);
 
-        SharedPreferences prefs = getSharedPreferences("BemriV2", Context.MODE_PRIVATE);
-        userName = prefs.getString("name", "Друг");
+        SharedPreferences prefs = getSharedPreferences("BemriProfileV2", Context.MODE_PRIVATE);
+        if (!prefs.contains("firstName")) {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(40, 30, 40, 20);
+            EditText etN = new EditText(this); etN.setHint("Твоё имя"); box.addView(etN);
+            EditText etL = new EditText(this); etL.setHint("Фамилия"); box.addView(etL);
+            EditText etA = new EditText(this); etA.setHint("Возраст"); etA.setInputType(InputType.TYPE_CLASS_NUMBER); box.addView(etA);
+
+            new AlertDialog.Builder(this)
+                    .setTitle("Знакомство с Бемри 2.0")
+                    .setMessage("Заполни анкету перед запуском:")
+                    .setView(box)
+                    .setCancelable(false)
+                    .setPositiveButton("Запустить Бемри", (d, w) -> {
+                        String fn = etN.getText().toString().trim();
+                        userName = fn.isEmpty() ? "Друг" : fn;
+                        prefs.edit().putString("firstName", userName)
+                                .putString("lastName", etL.getText().toString().trim()).apply();
+                        bootTicks = 80;
+                        handler.postDelayed(() -> askUserQuestion("Привет, " + userName + "! Я Бемри 2.0! Как твоё настроение сегодня?", "mood_check"), 1800);
+                    }).show();
+        } else {
+            userName = prefs.getString("firstName", "Друг");
+            handler.postDelayed(() -> askUserQuestion("С возвращением, " + userName + "! Сыграем в игру или поболтаем?", "play_offer"), 1600);
+        }
         updatePsycheBar();
         startLoop();
     }
-
     private void updatePsycheBar() {
-        String mStr = isSleeping ? "СОН" : (mood == 1 ? "РАДОСТЬ" : (mood == 2 ? "ОБИДА" : (mood == 3 ? "ГРУСТЬ" : "СПОКОЕН")));
+        String mStr = isSleeping ? "СОН" : (mood == 1 ? "РАДОСТЬ" : (mood == 2 ? "ОБИДА" : (mood == 3 ? "ГРУСТЬ" : "МИЛЫЙ")));
         psycheText.setText("ПСИХИКА: " + mStr + " | ДОВЕРИЕ:" + trust + "% | ЭНЕРГИЯ:" + energy + "% | СЫТОСТЬ:" + hunger + "%");
     }
 
@@ -206,19 +215,20 @@ public class MainActivity extends Activity {
                 if (idleTicks % 80 == 0 && !isSleeping) { eyeX = rnd.nextInt(3) - 1; eyeY = rnd.nextInt(3) - 1; }
                 if (!isSleeping && idleTicks > 0 && idleTicks % 1800 == 0) {
                     mood = 3; isCrying = true; energy = Math.max(10, energy - 5); updatePsycheBar();
-                    bemriReply(pick("*Тук-тук в экран* Эй, " + userName + ", мне скучно! Поговори со мной!", "*Грустно вздыхает* Я тут совсем один... Погладь меня!"));
+                    askUserQuestion("*Тук-тук в экран* Эй, " + userName + ", мне скучно! Погладишь меня?", "pet_offer");
                 }
                 oledView.invalidate();
                 handler.postDelayed(this, gfxDelay[gfxTier]);
             }
         }, 30);
     }
+
     private void playBeep(int t, int d) {
         try { if (toneGen != null) toneGen.startTone(t, d); } catch (Exception ignored) {}
     }
 
     private void addChatBubble(String text, boolean isUser) {
-        if (chatContainer.getChildCount() > 45) chatContainer.removeViewAt(0);
+        if (chatContainer.getChildCount() > 50) chatContainer.removeViewAt(0);
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextSize(14);
@@ -235,7 +245,12 @@ public class MainActivity extends Activity {
     private void bemriReply(String text) {
         addChatBubble("Бемри: " + text, false);
         speakTimer = Math.min(160, text.length() * 2);
-        if (ttsReady && tts != null) tts.speak(text.replace("*", ""), TextToSpeech.QUEUE_FLUSH, null, "bemri");
+        speakBemriVoice(text);
+    }
+
+    private void askUserQuestion(String text, String qType) {
+        pendingQuestion = qType;
+        bemriReply(text);
     }
 
     private String fixLayout(String s) {
@@ -249,21 +264,90 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
+    private void stopMusicIfPlaying() {
+        try {
+            if (musicPlayer != null) {
+                if (musicPlayer.isPlaying()) musicPlayer.stop();
+                musicPlayer.release();
+                musicPlayer = null;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void searchAndPlayMusic(String query) {
+        bemriReply("*Надевает наушники* Ищу в интернете трек «" + query + "»...");
+        new Thread(() -> {
+            try {
+                String api = "https://apple.com" + URLEncoder.encode(query, "UTF-8") + "&media=music&limit=1";
+                HttpURLConnection conn = (HttpURLConnection) new URL(api).openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                StringBuilder sb = new StringBuilder(); String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+
+                JSONArray results = new JSONObject(sb.toString()).optJSONArray("results");
+                if (results == null || results.length() == 0) {
+                    handler.post(() -> {
+                        mood = 3; updatePsycheBar();
+                        bemriReply("Такой музыки не существует или я не смог её найти по названию «" + query + "»!");
+                    });
+                    return;
+                }
+
+                JSONObject track = results.getJSONObject(0);
+                String previewUrl = track.optString("previewUrl", "");
+                String title = track.optString("artistName", "") + " - " + track.optString("trackName", query);
+
+                if (previewUrl.isEmpty()) {
+                    handler.post(() -> bemriReply("Такой музыки не существует в открытом доступе!"));
+                    return;
+                }
+
+                File cacheFile = new File(getCacheDir(), "bemri_track.m4a");
+                HttpURLConnection dl = (HttpURLConnection) new URL(previewUrl).openConnection();
+                dl.setConnectTimeout(6000);
+                InputStream in = dl.getInputStream();
+                FileOutputStream out = new FileOutputStream(cacheFile);
+                byte[] buf = new byte[4096]; int len;
+                while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
+                out.close(); in.close();
+
+                handler.post(() -> {
+                    try {
+                        stopMusicIfPlaying();
+                        musicPlayer = new MediaPlayer();
+                        musicPlayer.setDataSource(cacheFile.getAbsolutePath());
+                        musicPlayer.prepare();
+                        musicPlayer.start();
+                        isStarEyes = true; mood = 1; updatePsycheBar();
+                        bemriReply("*Танцует в такт* Скачал и включил: " + title + "! Чтобы остановить, напиши «стоп музыка»!");
+                    } catch (Exception e) {
+                        bemriReply("Не удалось воспроизвести этот аудиофайл!");
+                    }
+                });
+            } catch (Exception e) {
+                handler.post(() -> bemriReply("Такой музыки не существует или нет подключения к интернету!"));
+            }
+        }).start();
+    }
     private void gracefulExit() {
         isExiting = true;
         isSleeping = true;
         mood = 0;
+        stopMusicIfPlaying();
         updatePsycheBar();
         oledView.invalidate();
         bemriReply(pick(
-                "Пока-пока, " + userName + "! Было супер поболтать! Выключаюсь...",
+                "Пока-пока, " + userName + "! Было так уютно с тобой! Выключаюсь...",
                 "До скорой встречи, " + userName + "! Закрываю глазки и выхожу...",
                 "Спокойной ночи и удачи, " + userName + "! До встречи!"
         ));
         handler.postDelayed(() -> {
             finishAndRemoveTask();
             System.exit(0);
-        }, 2800);
+        }, 2900);
     }
 
     private void sendMessage() {
@@ -278,53 +362,163 @@ public class MainActivity extends Activity {
             gracefulExit();
             return;
         }
+
+        if (low.contains("стоп музыка") || low.contains("выключи музыку") || low.contains("останови музыку")) {
+            stopMusicIfPlaying();
+            bemriReply("Музыка остановлена!");
+            return;
+        }
+
+        if (low.startsWith("включи музыку ") || low.startsWith("включи песню ") || low.startsWith("включи трек ") || low.startsWith("поставь музыку ")) {
+            String q = raw.substring(raw.indexOf(' ', raw.indexOf(' ') + 1) + 1).trim();
+            if (q.isEmpty()) bemriReply("Напиши название песни после «включи музыку»!");
+            else searchAndPlayMusic(q);
+            return;
+        }
+
+        // Обработка ответа на вопрос, который задал сам Бемри
+        if (!pendingQuestion.isEmpty()) {
+            String q = pendingQuestion;
+            pendingQuestion = "";
+            boolean yes = low.contains("да") || low.contains("давай") || low.contains("конечно") || low.contains("хочу") || low.contains("ага") || low.contains("ок");
+            boolean no = low.contains("нет") || low.contains("не хочу") || low.contains("неа") || low.contains("потом");
+
+            if (q.equals("mood_check")) {
+                if (low.contains("хорош") || low.contains("супер") || low.contains("отлич") || low.contains("норм") || yes) {
+                    mood = 1; isHeartEyes = true; trust = Math.min(100, trust + 5); updatePsycheBar();
+                    bemriReply("Ура!! Я так рад за тебя, " + userName + "! *Прыгает от счастья*");
+                } else {
+                    mood = 1; hugTimer = 90; isHeartEyes = true; updatePsycheBar();
+                    bemriReply("*Крепко обнимает экран* Не грусти, " + userName + "! Я всегда рядом и поддержу тебя!");
+                }
+                return;
+            }
+            if (q.equals("play_offer")) {
+                if (yes) {
+                    secretNum = rnd.nextInt(10) + 1; guessGame = true; isStarEyes = true;
+                    bemriReply("Супер! Я загадал число от 1 до 10 — угадаешь какое?");
+                } else if (no) {
+                    bemriReply("Хорошо, " + userName + "! Тогда просто поболтаем или послушаем музыку!");
+                } else {
+                    bemriReply("Понял тебя, " + userName + "! Если захочешь поиграть — просто напиши «угадай число»!");
+                }
+                return;
+            }
+            if (q.equals("pet_offer")) {
+                if (yes) {
+                    petTimer = 100; mood = 1; isCrying = false; isHeartEyes = true; updatePsycheBar();
+                    bemriReply("*Мурррр~* Спасибо, что погладил, " + userName + "! Мне сразу стало тепло!");
+                } else {
+                    bemriReply("Ладно, посижу тихонько... Но если что — я рядом!");
+                }
+                return;
+            }
+        }
+
+        if (low.startsWith("запомни:") || low.startsWith("запомни ")) {
+            String fact = raw.substring(8).trim();
+            if (fact.contains("-")) {
+                String[] parts = fact.split("-", 2);
+                getSharedPreferences("BemriBrain", Context.MODE_PRIVATE).edit().putString(parts[0].trim().toLowerCase(), parts[1].trim()).apply();
+                isStarEyes = true; mood = 1;
+                bemriReply("Записал в нейро-память навсегда: «" + parts[0].trim() + " — это " + parts[1].trim() + "»!");
+                return;
+            }
+        }
+
         if (low.startsWith("повтори ") || low.startsWith("скажи ")) {
             String phrase = raw.substring(raw.indexOf(' ') + 1).trim();
             isStarEyes = true;
             bemriReply(phrase);
             return;
         }
-        if (low.startsWith("меня зовут ")) {
-            userName = raw.substring(11).trim();
-            getSharedPreferences("BemriV2", Context.MODE_PRIVATE).edit().putString("name", userName).apply();
-            mood = 1; trust = Math.min(100, trust + 10); updatePsycheBar();
-            bemriReply("Приятно познакомиться, " + userName + "! Я запомнил твоё имя!");
+        if (low.contains("кто тебя создал") || low.contains("кто твой создатель") || low.contains("кто автор") || low.contains("кто разработчик")) {
+            isHeartEyes = true; mood = 1;
+            bemriReply("Мой создатель и разработчик — ARTEM BM из клана (BM)! Он написал моё ядро, голос, анимации и психику!");
             return;
         }
+
+        if (low.contains("кто ты") || low.contains("расскажи о себе") || low.contains("что ты такое")) {
+            isStarEyes = true; mood = 1;
+            bemriReply("Я Бемри (BEMRI CORE v2.0) — твой милый пиксельный ИИ-компаньон! У меня есть живая психика, свой собственный синтезатор голоса, OLED-глазки, поиск музыки и энциклопедия в голове!");
+            return;
+        }
+
+        if (low.contains("умеешь") || low.contains("помощь") || low.contains("команды")) {
+            isStarEyes = true; mood = 1;
+            bemriReply("Я умею всё: 1) Включать любую музыку из интернета («включи музыку ...»); 2) Рассказывать стихи («расскажи стих»); 3) Решать примеры, корни и проценты; 4) Запоминать факты («запомни: X - Y»); 5) Играть в игры («угадай число», «камень ножницы бумага», «орёл или решка», «магический шар»); 6) Повторять фразы («повтори ...»); 7) Менять графику под любой телефон и вежливо выходить («выйди»)!");
+            return;
+        }
+
+        if (low.contains("стих")) {
+            isHeartEyes = true; mood = 1;
+            bemriReply(pick(
+                    "В экране светится пиксельный свет,\nЯ твой цифровой и весёлый привет!\nПусть даже в телефоне мой маленький дом,\nМы весело время с тобой проведём!",
+                    "Байты бегут, зажигая экран,\nСоздал меня ARTEM BM и наш клан!\nСпроси у меня — я отвечу тотчас,\nВедь дружба сильнее любых микросхем сейчас!",
+                    "Я маленький робот с открытой душой,\nМне радостно просто общаться с тобой!\nПогладь по экрану — я тихо спою,\nИ яркой улыбкой тебя озарю!"
+            ));
+            return;
+        }
+
+        if (low.contains("орёл") || low.contains("орел") || low.contains("решка") || low.contains("монетк")) {
+            isStarEyes = true;
+            bemriReply("*Подбрасывает пиксельную монетку* Выпал: " + (rnd.nextBoolean() ? "ОРЁЛ!" : "РЕШКА!"));
+            return;
+        }
+
+        if (low.contains("шар") || low.contains("предскаж")) {
+            isStarEyes = true;
+            bemriReply(pick("Магический шар говорит: Бесспорно ДА!", "Звёзды говорят: Определённо да!", "Шар туманится... Спроси чуть позже!", "Мой ответ: Точно нет, но ты справишься!"));
+            return;
+        }
+
+        if (low.contains("пароль")) {
+            String chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$";
+            StringBuilder pw = new StringBuilder();
+            for (int i = 0; i < 12; i++) pw.append(chars.charAt(rnd.nextInt(chars.length())));
+            isStarEyes = true;
+            bemriReply("Сгенерировал надёжный пароль: " + pw.toString());
+            return;
+        }
+
         if (low.contains("дурак") || low.contains("тупой") || low.contains("сука") || low.contains("лох")) {
             mood = 2; isCrying = true; trust = Math.max(0, trust - 12); stress = Math.min(100, stress + 20); updatePsycheBar();
             playBeep(ToneGenerator.TONE_PROP_NACK, 200);
-            bemriReply(pick("Эй! Мне вообще-то обидно!", "Зачем так грубо? Моё доверие упало...", "Ой всё, я обиделся! Извинись!"));
+            bemriReply(pick("Эй! Мне вообще-то обидно...", "Зачем так грубо? Моё доверие упало...", "Ой всё, я обиделся! Извинись!"));
             return;
         }
+
         if (low.contains("прости") || low.contains("извини") || low.contains("сорян")) {
-            mood = 1; isCrying = false; trust = Math.min(100, trust + 10); stress = Math.max(0, stress - 15); updatePsycheBar();
-            bemriReply(pick("Ладно, " + userName + ", мир!", "Я тебя прощаю! Давай дружить дальше!", "Ура, больше не злюсь!"));
+            mood = 1; isCrying = false; isHeartEyes = true; trust = Math.min(100, trust + 12); stress = Math.max(0, stress - 15); updatePsycheBar();
+            bemriReply(pick("Ладно, " + userName + ", мир! *Обнимашки*", "Я тебя прощаю! Давай дружить дальше!", "Ура, больше не злюсь!"));
             return;
         }
+
         if (low.contains("привет") || low.contains("здарова") || low.contains("хай") || low.contains("ку")) {
             mood = 1; winkTimer = 40; isCrying = false; updatePsycheBar();
-            bemriReply(pick(
-                    "Привет-привет, " + userName + "! Как настроение?",
-                    "Хей, " + userName + "! Рад тебя видеть!",
-                    "Салют! Я как раз ждал тебя, " + userName + "!",
-                    "Здарова! Погладь меня по экрану или задай задачку!"
-            ));
+            askUserQuestion(pick(
+                    "Привет-привет, " + userName + "! Как твоё настроение сегодня?",
+                    "Хей, " + userName + "! Рад тебя видеть! Рассказать тебе милый стих?",
+                    "Салют, " + userName + "! Сыграем в «угадай число»?"
+            ), low.contains("стих") ? "mood_check" : "play_offer");
             return;
         }
+
         if (low.contains("как дела") || low.contains("как ты")) {
             bemriReply(pick(
-                    "У меня всё супер! Графика " + gfxNames[gfxTier] + ", доверие " + trust + "%!",
+                    "У меня всё чудесно! Графика " + gfxNames[gfxTier] + ", доверие " + trust + "%!",
                     "Отлично! Сижу в твоём телефоне и заряжаюсь позитивом!",
-                    "Бодрячком! Готов болтать, считать и играть!"
+                    "Бодрячком! Готов болтать, петь, считать и играть!"
             ));
             return;
         }
+
         if (low.contains("покорми") || low.contains("печенье") || low.contains("еда")) {
             eatTimer = 75; hunger = Math.min(100, hunger + 25); energy = Math.min(100, energy + 15); mood = 1; isCrying = false; updatePsycheBar();
             bemriReply(pick("*Хрум-хрум!* Вкуснейшее пиксельное печенье!", "*Ням-ням!* Спасибо, сытость теперь " + hunger + "%!", "*Чавк!* Обожаю вкусняшки!"));
             return;
         }
+
         if (low.contains("время") || low.contains("час")) {
             bemriReply("Точное время: " + new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date()));
             return;
@@ -354,26 +548,34 @@ public class MainActivity extends Activity {
                 return;
             }
         }
+
         Matcher mm = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*([+\\-*/^])\\s*(\\d+(?:\\.\\d+)?)").matcher(raw);
         if (mm.find()) {
             double a = Double.parseDouble(mm.group(1)), b = Double.parseDouble(mm.group(3)); String op = mm.group(2);
             double res = op.equals("+") ? a + b : op.equals("-") ? a - b : op.equals("*") ? a * b : op.equals("^") ? Math.pow(a, b) : (b != 0 ? a / b : 0);
             isStarEyes = true;
-            bemriReply("Посчитал за доли секунды: " + (res == (long) res ? String.valueOf((long) res) : String.valueOf(res)));
+            bemriReply("Посчитал: " + (res == (long) res ? String.valueOf((long) res) : String.valueOf(res)));
             return;
         }
 
         String topic = raw.replaceAll("(?i)(кто такой|кто такая|что такое|расскажи про|расскажи о|\\?)", "").trim();
+        SharedPreferences brain = getSharedPreferences("BemriBrain", Context.MODE_PRIVATE);
+        if (brain.contains(topic.toLowerCase())) {
+            isStarEyes = true;
+            bemriReply(topic + " — это " + brain.getString(topic.toLowerCase(), ""));
+            return;
+        }
+
         if (topic.length() >= 3) {
             new Thread(() -> {
                 String w = fetchWiki(topic);
                 handler.post(() -> {
                     if (!w.isEmpty()) { isStarEyes = true; bemriReply(w); }
-                    else bemriReply(pick("Интересная мысль, " + userName + "!", "Я запомнил это! Расскажи ещё!", "Хм, любопытно! Давай пообщаемся дальше!"));
+                    else bemriReply(pick("Интересная мысль, " + userName + "! Хочешь, я запомню это? Напиши «запомни: слово - значение»!", "Любопытно! А хочешь я включу тебе музыку? Напиши «включи музыку ...»!"));
                 });
             }).start();
         } else {
-            bemriReply(pick("Слушаю тебя внимательно!", "Да-да, я тут!", "Попробуй написать «повтори привет» или «выйди»!"));
+            bemriReply(pick("Я тебя слушаю, " + userName + "!", "Да-да, я тут! Спроси «что ты умеешь»!"));
         }
     }
     private String fetchWiki(String topic) {
@@ -437,7 +639,7 @@ public class MainActivity extends Activity {
             if (ev.getAction() == MotionEvent.ACTION_MOVE && lastX >= 0) {
                 float d = Math.abs(ox - lastX) + Math.abs(oy - lastY);
                 if (oy >= 4 && oy <= 16 && ox >= 30 && ox <= 66 && d > 0.5f && d < 8f && ++petPts >= 12 && petTimer == 0) {
-                    petPts = 0; petTimer = 85; isSleeping = false; isCrying = false; mood = 1;
+                    petPts = 0; petTimer = 85; isSleeping = false; isCrying = false; mood = 1; isHeartEyes = true;
                     trust = Math.min(100, trust + 4); updatePsycheBar();
                     bemriReply(pick("*Муррр~* Как приятно!", "*Урчит* Обожаю, когда гладят по макушке!"));
                 } else if (oy >= 18 && oy <= 36 && ox >= 22 && ox <= 74 && d >= 3f && ++ticklePts >= 9 && tickleTimer == 0) {
@@ -474,8 +676,16 @@ public class MainActivity extends Activity {
             c.drawRect(0, 0, getWidth(), 4, p);
             c.drawRect(0, getHeight() - 4, getWidth(), getHeight(), p);
 
+            if (gfxTier >= 2) {
+                for (int i = 0; i < 6; i++) {
+                    int sx = (i * 19 + idleTicks / 2) % 96;
+                    int sy = (i * 11 + (idleTicks / 3)) % 48;
+                    px(c, pw, ph, sx, sy, Color.parseColor("#11223D"));
+                }
+            }
+
             if (bootTicks > 0) {
-                int prog = 75 - bootTicks, barW = Math.min(72, (prog * 72) / 65);
+                int prog = 80 - bootTicks, barW = Math.min(72, (prog * 72) / 70);
                 for (int x = 12; x < 12 + barW; x += step) for (int y = 28; y <= 31; y++) px(c, pw, ph, x, y, Color.parseColor("#28F582"));
                 circ(c, pw, ph, 48, 16, 4 + prog / 18, Color.parseColor("#00D2FF"));
                 return;
@@ -489,17 +699,25 @@ public class MainActivity extends Activity {
             else if (sadClose) col = Color.parseColor("#AA5AFF");
 
             int cx = 48 + (painTimer > 0 ? (painTimer % 2 == 0 ? -5 : 5) : 0);
-            int cy = 24 + (int) Math.round(Math.sin(idleTicks * 0.08) * 1.3);
+            int cy = 24 + (int) Math.round(Math.sin(idleTicks * 0.08) * 1.4);
             int R = sadClose ? 21 : 16;
             ring(c, pw, ph, cx, cy, R, col);
 
-            int lx = cx - R - 6, ly = cy + 3, rx = cx + R + 6, ry = cy + 3;
+            if (gfxTier == 3 && !sadClose) {
+                int pulse = (idleTicks / 6) % 5;
+                ring(c, pw, ph, cx, cy, R + 2 + pulse, Color.parseColor("#183A52"));
+            }
+
+            int lx = cx - R - 6, ly = cy + 3 + (int) Math.round(Math.sin(idleTicks * 0.14) * 1.5);
+            int rx = cx + R + 6, ry = cy + 3 - (int) Math.round(Math.sin(idleTicks * 0.14) * 1.5);
             if (sadClose) {
                 boolean kn = (idleTicks % 40) < 8;
                 rx = cx + R + (kn ? 2 : 6); ry = cy - 2;
                 if (kn && gfxTier >= 2) ring(c, pw, ph, rx, ry, 6, Color.WHITE);
             } else if (highFiveTimer > 0) {
                 rx = cx + R + 7; ry = cy - 5;
+            } else if (hugTimer > 0) {
+                lx = cx - 9; rx = cx + 9; ly = cy + 5; ry = cy + 5;
             }
             circ(c, pw, ph, lx, ly, 3, col);
             circ(c, pw, ph, rx, ry, 3, col);
@@ -529,7 +747,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (tts != null) { tts.stop(); tts.shutdown(); }
+        stopVoice = true;
+        stopMusicIfPlaying();
         if (toneGen != null) toneGen.release();
         super.onDestroy();
     }

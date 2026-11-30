@@ -42,7 +42,9 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 import java.util.regex.Matcher;
@@ -52,8 +54,8 @@ public class MainActivity extends Activity {
 
     private String userName = "Друг";
     private int gfxTier = 1;
-    private final String[] gfxNames = {"УЖАСНАЯ", "ОБЫЧНАЯ", "МЕГА", "УЛЬТРА"};
-    private final int[] gfxDelay = {65, 33, 20, 16};
+    private final List<String> gfxNames = Arrays.asList("УЖАСНАЯ", "ОБЫЧНАЯ", "МЕГА", "УЛЬТРА");
+    private final List<Integer> gfxDelay = Arrays.asList(65, 33, 20, 16);
 
     private int mood = 0, hunger = 80, energy = 85, trust = 70, stress = 10, idleTicks = 0, bootTicks = 80;
     private boolean isSleeping = false, isStarEyes = false, isHeartEyes = false, isCrying = false, isExiting = false;
@@ -75,6 +77,76 @@ public class MainActivity extends Activity {
     private TextView psycheText;
     private Button gfxBtn;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private void detectHardware() {
+        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(mi);
+        long ramMb = mi.totalMem / (1024L * 1024L);
+        int cores = Runtime.getRuntime().availableProcessors();
+        if (ramMb <= 2200 || cores <= 4) gfxTier = 0;
+        else if (ramMb <= 4200) gfxTier = 1;
+        else if (ramMb <= 6500) gfxTier = 2;
+        else gfxTier = 3;
+    }
+
+    private String pick(String... arr) {
+        return arr[rnd.nextInt(arr.length)];
+    }
+
+    private void speakBemriVoice(String rawText) {
+        stopVoice = true;
+        final String clean = rawText.replaceAll("\\*[^*]*\\*", "").trim();
+        if (clean.isEmpty()) return;
+
+        new Thread(() -> {
+            try {
+                Thread.sleep(35);
+                stopVoice = false;
+                int sr = 22050;
+                int charSamples = (int) (sr * 0.048);
+                int total = Math.min(sr * 5, clean.length() * charSamples);
+                if (total <= 0) return;
+
+                short[] pcm = new short[total];
+                boolean isQ = clean.endsWith("?");
+                double phase = 0.0;
+
+                for (int i = 0; i < total; i++) {
+                    int idx = i / charSamples;
+                    if (idx >= clean.length()) break;
+                    char ch = Character.toLowerCase(clean.charAt(idx));
+                    int posInChar = i % charSamples;
+
+                    if (ch == ' ' || ch == ',' || ch == '.' || ch == '!' || ch == '?' || ch == '-') {
+                        pcm[i] = 0;
+                        continue;
+                    }
+
+                    double baseFreq = 260.0 + (ch % 19) * 14.0;
+                    if ("аоуыэяёюие".indexOf(ch) >= 0) baseFreq += 45.0;
+                    if (isQ && idx > clean.length() - 5) baseFreq += 65.0;
+                    if (mood == 1) baseFreq += 25.0;
+                    else if (mood == 2 || mood == 3) baseFreq -= 35.0;
+
+                    double env = Math.sin(Math.PI * ((double) posInChar / charSamples));
+                    phase += (2.0 * Math.PI * baseFreq) / sr;
+                    double wave = 0.65 * Math.sin(phase) + 0.35 * Math.sin(phase * 2.02);
+                    pcm[i] = (short) (wave * env * 11000);
+                }
+
+                int bufSize = Math.max(AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), pcm.length * 2);
+                AudioTrack track = new AudioTrack(
+                        new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioFormat.CONTENT_TYPE_SPEECH).build(),
+                        new AudioFormat.Builder().setSampleRate(sr).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build(),
+                        bufSize, AudioTrack.MODE_STATIC, AudioManager.AUDIO_SESSION_ID_GENERATE);
+
+                track.write(pcm, 0, pcm.length);
+                if (!stopVoice) track.play();
+                Thread.sleep((pcm.length * 1000L) / sr + 80);
+                track.release();
+            } catch (Exception ignored) {}
+        }).start();
+    }
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -99,15 +171,15 @@ public class MainActivity extends Activity {
         top.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         gfxBtn = new Button(this);
-        gfxBtn.setText("ГРФ: " + gfxNames[gfxTier]);
+        gfxBtn.setText("ГРФ: " + gfxNames.get(gfxTier));
         gfxBtn.setTextSize(11);
         gfxBtn.setTextColor(Color.parseColor("#031209"));
         gfxBtn.setBackgroundColor(Color.parseColor("#28F582"));
         gfxBtn.setPadding(14, 6, 14, 6);
         gfxBtn.setOnClickListener(v -> {
             gfxTier = (gfxTier + 1) % 4;
-            gfxBtn.setText("ГРФ: " + gfxNames[gfxTier]);
-            bemriReply("Графика переключена на: " + gfxNames[gfxTier] + "!");
+            gfxBtn.setText("ГРФ: " + gfxNames.get(gfxTier));
+            bemriReply("Графика переключена на: " + gfxNames.get(gfxTier) + "!");
         });
         top.addView(gfxBtn);
         root.addView(top);
@@ -218,7 +290,7 @@ public class MainActivity extends Activity {
                     askUserQuestion("*Тук-тук в экран* Эй, " + userName + ", мне скучно! Погладишь меня?", "pet_offer");
                 }
                 oledView.invalidate();
-                handler.postDelayed(this, gfxDelay[gfxTier]);
+                handler.postDelayed(this, gfxDelay.get(gfxTier));
             }
         }, 30);
     }
@@ -310,8 +382,8 @@ public class MainActivity extends Activity {
                 dl.setConnectTimeout(6000);
                 InputStream in = dl.getInputStream();
                 FileOutputStream out = new FileOutputStream(cacheFile);
-                byte[] buf = new byte[4096]; int len;
-                while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
+                int b;
+                while ((b = in.read()) != -1) out.write(b);
                 out.close(); in.close();
 
                 handler.post(() -> {
@@ -370,13 +442,14 @@ public class MainActivity extends Activity {
         }
 
         if (low.startsWith("включи музыку ") || low.startsWith("включи песню ") || low.startsWith("включи трек ") || low.startsWith("поставь музыку ")) {
-            String q = raw.substring(raw.indexOf(' ', raw.indexOf(' ') + 1) + 1).trim();
+            int sp1 = raw.indexOf(' ');
+            int sp2 = raw.indexOf(' ', sp1 + 1);
+            String q = (sp2 > 0) ? raw.substring(sp2 + 1).trim() : "";
             if (q.isEmpty()) bemriReply("Напиши название песни после «включи музыку»!");
             else searchAndPlayMusic(q);
             return;
         }
 
-        // Обработка ответа на вопрос, который задал сам Бемри
         if (!pendingQuestion.isEmpty()) {
             String q = pendingQuestion;
             pendingQuestion = "";
@@ -417,11 +490,13 @@ public class MainActivity extends Activity {
 
         if (low.startsWith("запомни:") || low.startsWith("запомни ")) {
             String fact = raw.substring(8).trim();
-            if (fact.contains("-")) {
-                String[] parts = fact.split("-", 2);
-                getSharedPreferences("BemriBrain", Context.MODE_PRIVATE).edit().putString(parts[0].trim().toLowerCase(), parts[1].trim()).apply();
+            int dash = fact.indexOf('-');
+            if (dash > 0) {
+                String k = fact.substring(0, dash).trim();
+                String v = fact.substring(dash + 1).trim();
+                getSharedPreferences("BemriBrain", Context.MODE_PRIVATE).edit().putString(k.toLowerCase(), v).apply();
                 isStarEyes = true; mood = 1;
-                bemriReply("Записал в нейро-память навсегда: «" + parts[0].trim() + " — это " + parts[1].trim() + "»!");
+                bemriReply("Записал в нейро-память навсегда: «" + k + " — это " + v + "»!");
                 return;
             }
         }
@@ -498,15 +573,15 @@ public class MainActivity extends Activity {
             mood = 1; winkTimer = 40; isCrying = false; updatePsycheBar();
             askUserQuestion(pick(
                     "Привет-привет, " + userName + "! Как твоё настроение сегодня?",
-                    "Хей, " + userName + "! Рад тебя видеть! Рассказать тебе милый стих?",
-                    "Салют, " + userName + "! Сыграем в «угадай число»?"
-            ), low.contains("стих") ? "mood_check" : "play_offer");
+                    "Хей, " + userName + "! Рад тебя видеть! Сыграем в «угадай число»?",
+                    "Салют, " + userName + "! Как проходит твой день?"
+            ), "mood_check");
             return;
         }
 
         if (low.contains("как дела") || low.contains("как ты")) {
             bemriReply(pick(
-                    "У меня всё чудесно! Графика " + gfxNames[gfxTier] + ", доверие " + trust + "%!",
+                    "У меня всё чудесно! Графика " + gfxNames.get(gfxTier) + ", доверие " + trust + "%!",
                     "Отлично! Сижу в твоём телефоне и заряжаюсь позитивом!",
                     "Бодрячком! Готов болтать, петь, считать и играть!"
             ));
